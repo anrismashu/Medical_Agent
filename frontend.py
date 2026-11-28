@@ -41,7 +41,7 @@ from live_voice import live_voice_console
 API_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
 START_COMMAND = "python -m uvicorn backend:app --reload --port 8000"
 
-HEALTH_TIMEOUT = 3
+HEALTH_TIMEOUT = 70
 REQUEST_TIMEOUT = 180
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
