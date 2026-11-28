@@ -3,68 +3,43 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
+from collections import defaultdict, deque
 from functools import lru_cache
-from typing import List, TypedDict
 
 from dotenv import load_dotenv
 from groq import Groq
 from gtts import gTTS
-from langchain_community.tools import DuckDuckGoSearchResults
-from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_groq import ChatGroq
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.graph import END, StateGraph
 
-from ingest import get_vectorstore
+from ingest import search_library
+
 
 load_dotenv()
 
 
-class AgentState(TypedDict, total=False):
-    query: str
-    urgent: bool
-    intent: str
-    kb_context: str
-    sources: List[str]
-    needs_web_search: bool
-    web_context: str
-    response: str
+class FeatureNotConfigured(RuntimeError):
+    pass
 
 
-RED_FLAG_PHRASES = [
+RED_FLAG_PHRASES = (
     "chest pain",
-    "cannot breathe",
     "trouble breathing",
     "difficulty breathing",
+    "cannot breathe",
+    "signs of stroke",
     "face drooping",
-    "slurred speech",
-    "one sided weakness",
-    "suicide",
-    "kill myself",
+    "severe bleeding",
     "overdose",
-    "poisoning",
-    "uncontrolled bleeding",
-]
+    "suicidal",
+    "kill myself",
+)
+
+FOLLOW_UP_WORDS = re.compile(
+    r"\b(it|that|those|them|more|why|how|what about)\b",
+    re.IGNORECASE,
+)
 
 
-@lru_cache(maxsize=1)
-def get_llm() -> ChatGroq | None:
-    """Create the Groq LangChain model only when configured."""
-
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    model_name = os.getenv("GROQ_MODEL", "").strip()
-
-    if not api_key or not model_name:
-        return None
-
-    return ChatGroq(
-        model=model_name,
-        temperature=0.2,
-        groq_api_key=api_key,
-    )
-
-
-@lru_cache(maxsize=1)
 def get_groq_client() -> Groq | None:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
 
@@ -74,314 +49,272 @@ def get_groq_client() -> Groq | None:
     return Groq(api_key=api_key)
 
 
-@lru_cache(maxsize=1)
-def get_web_search_tool() -> DuckDuckGoSearchResults:
-    return DuckDuckGoSearchResults(num_results=3)
+def _require_groq() -> Groq:
+    client = get_groq_client()
+
+    if client is None:
+        raise FeatureNotConfigured(
+            "GROQ_API_KEY is not configured on the backend."
+        )
+
+    return client
 
 
-def emergency_response(_: AgentState) -> dict:
+def emergency_response(_: dict | None = None) -> dict:
     return {
         "response": (
             "Your message may describe an emergency. Please contact your local "
             "emergency number or go to the nearest emergency department now. "
-            "Do not wait for an online chatbot response. "
-            "If you may harm yourself, contact emergency services or a local crisis line "
-            "and stay with someone you trust."
+            "Do not wait for an online chatbot response."
         ),
         "sources": [],
     }
 
 
-def triage_query(state: AgentState) -> dict:
-    query = state["query"].lower()
-    urgent = any(phrase in query for phrase in RED_FLAG_PHRASES)
-    return {"urgent": urgent}
+def _looks_like_personal_emergency(query: str) -> bool:
+    lowered = query.lower()
 
-
-def route_after_triage(state: AgentState) -> str:
-    return "urgent" if state.get("urgent") else "continue"
-
-
-def understand_query(state: AgentState) -> dict:
-    llm = get_llm()
-
-    if llm is None:
-        return {"intent": state["query"]}
-
-    prompt = (
-        "Summarize this medical question and its main medical concepts in one sentence. "
-        "Do not diagnose.\n\n"
-        f"Question: {state['query']}"
+    personal_markers = (
+        "i have",
+        "i am having",
+        "i'm having",
+        "my chest",
+        "my face",
+        "my breathing",
+        "help me",
+        "happening to me",
     )
 
-    try:
-        result = llm.invoke([HumanMessage(content=prompt)])
-        return {"intent": str(result.content).strip()}
-    except Exception:
-        return {"intent": state["query"]}
+    return (
+        any(phrase in lowered for phrase in RED_FLAG_PHRASES)
+        and any(marker in lowered for marker in personal_markers)
+    )
 
 
-def retrieve_from_kb(state: AgentState) -> dict:
-    try:
-        vectorstore = get_vectorstore()
-        documents = vectorstore.similarity_search(state["query"], k=4)
-    except Exception:
-        documents = []
+def _format_context(documents: list[dict]) -> tuple[str, list[str]]:
+    passages: list[str] = []
+    sources: list[str] = []
 
-    if not documents:
-        return {
-            "kb_context": "",
-            "sources": [],
-        }
+    for index, document in enumerate(documents, start=1):
+        source = document.get("source_file", "Medical library")
+        page = document.get("page_number", "N/A")
+        text = document.get("text", "")
 
-    context_parts = []
-    sources = []
+        passages.append(f"[{index}] {source}, page {page}\n{text}")
 
-    for document in documents:
-        page_number = document.metadata.get("page_number", "N/A")
-        source_file = document.metadata.get("source_file", "Medical Knowledge Base")
-
-        context_parts.append(
-            f"[{source_file} — Page {page_number}]\n{document.page_content}"
-        )
-
-        citation = f"{source_file} (Page {page_number})"
+        citation = f"{source} (Page {page})"
         if citation not in sources:
             sources.append(citation)
 
-    return {
-        "kb_context": "\n\n".join(context_parts),
-        "sources": sources,
-    }
+    return "\n\n".join(passages), sources
 
 
-def decide_search(state: AgentState) -> dict:
-    """Use web search only if enabled and the PDF has no useful context."""
-
-    web_search_enabled = (
-        os.getenv("ENABLE_WEB_SEARCH", "false").strip().lower() == "true"
-    )
-
-    if not web_search_enabled:
-        return {"needs_web_search": False}
-
-    if not state.get("kb_context"):
-        return {"needs_web_search": True}
-
-    return {"needs_web_search": False}
-
-
-def route_after_search_decision(state: AgentState) -> str:
-    return "web_search" if state.get("needs_web_search") else "generate"
-
-
-def run_web_search(state: AgentState) -> dict:
-    try:
-        search_tool = get_web_search_tool()
-        results = search_tool.invoke(
-            f"reliable medical information {state['query']}"
-        )
-
-        updated_sources = state.get("sources", []) + [
-            "DuckDuckGo web search results"
-        ]
-
-        return {
-            "web_context": str(results),
-            "sources": updated_sources,
-        }
-
-    except Exception as error:
-        return {
-            "web_context": f"Web search unavailable: {error}",
-        }
-
-
-def local_evidence_fallback(state: AgentState) -> str:
-    context = state.get("kb_context", "")
-
-    if not context:
-        return (
-            "No matching information was found in the local medical library yet. "
-            "Upload a reliable and current medical PDF, or consult a qualified clinician "
-            "for personal medical advice."
-        )
-
-    return (
-        "The language model is not configured, so here are the most relevant "
-        "passages from your local medical library:\n\n"
-        f"{context[:3500]}\n\n"
-        "Educational information only — not a diagnosis. Seek professional care "
-        "for personal medical advice."
-    )
-
-
-def generate_response(state: AgentState) -> dict:
-    llm = get_llm()
-
-    if llm is None:
-        return {"response": local_evidence_fallback(state)}
-
-    system_prompt = """
-You are a careful medical education assistant.
+def _medical_system_prompt() -> str:
+    return """
+You are MedGuide, an evidence-led medical education assistant.
 
 Rules:
-- Use the supplied PDF knowledge-base context first.
-- Never diagnose an individual or prescribe treatment or medication doses.
-- If the sources are insufficient, say so clearly.
-- Structure answers clearly with headings or bullet points.
-- Cite supplied PDF sources when relevant.
-- End every answer with exactly:
-  Educational information only — not a diagnosis. Seek professional care for personal medical advice.
-"""
+- Give educational information, not a personal diagnosis.
+- Do not prescribe medicines, doses, or treatment plans.
+- Use short headings and bullet points when useful.
+- If local PDF passages are supplied, ground the response in them.
+- Cite local passages using [1], [2], and so on when they are used.
+- If there are no relevant local passages, say that clearly and provide cautious,
+  general medical education.
+- For urgent symptoms, tell the person to contact emergency services.
+- End every answer with: "Educational information only — not a diagnosis. Seek
+  professional care for personal medical advice."
+""".strip()
 
-    user_prompt = f"""
-User question:
-{state["query"]}
 
-Interpreted intent:
-{state.get("intent", "")}
+class LightweightMedicalAgent:
+    """Keeps the old medical_agent.invoke(...) interface without LangGraph."""
 
-Local PDF knowledge-base context:
-{state.get("kb_context", "No relevant local PDF context found.")}
-
-Optional web context:
-{state.get("web_context", "No web search used.")}
-"""
-
-    try:
-        result = llm.invoke(
-            [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=user_prompt),
-            ]
+    def __init__(self) -> None:
+        self.history: dict[str, deque[tuple[str, str]]] = defaultdict(
+            lambda: deque(maxlen=4)
         )
 
-        response = str(result.content).strip()
+    def invoke(self, state: dict, config: dict | None = None) -> dict:
+        query = str(state.get("query", "")).strip()
 
-        if "Educational information only" not in response:
-            response += (
-                "\n\nEducational information only — not a diagnosis. "
-                "Seek professional care for personal medical advice."
+        if not query:
+            return {
+                "response": "Please enter a medical question.",
+                "sources": [],
+            }
+
+        if _looks_like_personal_emergency(query):
+            return emergency_response()
+
+        thread_id = "default_session"
+
+        if config:
+            thread_id = (
+                config.get("configurable", {}).get("thread_id")
+                or thread_id
             )
 
-        return {"response": response}
+        documents = search_library(query, limit=4)
+        context, sources = _format_context(documents)
 
-    except Exception as error:
+        recent_turns = self.history[thread_id]
+        history_text = "\n".join(
+            f"User: {old_query}\nMedGuide: {old_answer[:500]}"
+            for old_query, old_answer in recent_turns
+        )
+
+        user_message = f"""
+Question:
+{query}
+
+Relevant local medical-library passages:
+{context if context else "No relevant local PDF passages were found."}
+
+Recent conversation:
+{history_text if history_text else "No previous conversation."}
+""".strip()
+
+        try:
+            client = _require_groq()
+
+            response = client.chat.completions.create(
+                model=os.getenv(
+                    "GROQ_MODEL",
+                    "openai/gpt-oss-20b",
+                ),
+                temperature=0.2,
+                max_tokens=900,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": _medical_system_prompt(),
+                    },
+                    {
+                        "role": "user",
+                        "content": user_message,
+                    },
+                ],
+            )
+
+            answer = (
+                response.choices[0].message.content
+                or "I could not prepare an answer."
+            ).strip()
+
+        except FeatureNotConfigured as error:
+            answer = (
+                f"{error} Add the key in Render Environment settings, then "
+                "redeploy the backend."
+            )
+
+        except Exception as error:
+            raise RuntimeError(
+                f"Groq could not generate the answer: {error}"
+            ) from error
+
+        recent_turns.append((query, answer))
+
         return {
-            "response": (
-                f"{local_evidence_fallback(state)}\n\n"
-                f"LLM connection issue: {error}"
-            )
+            "response": answer,
+            "sources": sources,
         }
 
 
-workflow = StateGraph(AgentState)
-
-workflow.add_node("triage", triage_query)
-workflow.add_node("urgent", emergency_response)
-workflow.add_node("understand", understand_query)
-workflow.add_node("retrieve", retrieve_from_kb)
-workflow.add_node("decide", decide_search)
-workflow.add_node("web_search", run_web_search)
-workflow.add_node("generate", generate_response)
-
-workflow.set_entry_point("triage")
-
-workflow.add_conditional_edges(
-    "triage",
-    route_after_triage,
-    {
-        "urgent": "urgent",
-        "continue": "understand",
-    },
-)
-
-workflow.add_edge("urgent", END)
-workflow.add_edge("understand", "retrieve")
-workflow.add_edge("retrieve", "decide")
-
-workflow.add_conditional_edges(
-    "decide",
-    route_after_search_decision,
-    {
-        "web_search": "web_search",
-        "generate": "generate",
-    },
-)
-
-workflow.add_edge("web_search", "generate")
-workflow.add_edge("generate", END)
-
-memory = MemorySaver()
-medical_agent = workflow.compile(checkpointer=memory)
+medical_agent = LightweightMedicalAgent()
 
 
-def transcribe_audio(audio_bytes: bytes, filename: str = "voice.wav") -> str:
-    client = get_groq_client()
-
-    if client is None:
-        raise RuntimeError("Add GROQ_API_KEY to .env before using voice input.")
-
-    model_name = os.getenv(
-        "GROQ_TRANSCRIPTION_MODEL",
-        "whisper-large-v3-turbo",
-    )
+def transcribe_audio(
+    audio_bytes: bytes,
+    filename: str = "voice.webm",
+) -> str:
+    client = _require_groq()
 
     transcription = client.audio.transcriptions.create(
         file=(filename, audio_bytes),
-        model=model_name,
+        model=os.getenv(
+            "GROQ_TRANSCRIPTION_MODEL",
+            "whisper-large-v3-turbo",
+        ),
         temperature=0,
     )
 
-    return transcription.text
+    return str(transcription.text).strip()
 
 
 def text_to_speech_base64(text: str) -> str:
-    clean_text = text.replace("*", "").replace("#", "")[:1200]
+    """Free speech output. Returns an empty string if TTS is unavailable."""
 
-    speech = gTTS(text=clean_text, lang="en")
-    buffer = io.BytesIO()
-    speech.write_to_fp(buffer)
-    buffer.seek(0)
+    clean_text = re.sub(r"[*#`_]", "", text)
+    clean_text = clean_text[:1800].strip()
 
-    return base64.b64encode(buffer.read()).decode("utf-8")
+    if not clean_text:
+        return ""
+
+    try:
+        buffer = io.BytesIO()
+
+        gTTS(
+            text=clean_text,
+            lang=os.getenv("GTTS_LANG", "en"),
+        ).write_to_fp(buffer)
+
+        return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+    except Exception:
+        return ""
 
 
 def analyze_medical_image(image_bytes: bytes, prompt: str) -> str:
-    client = get_groq_client()
-    vision_model = os.getenv("GROQ_VISION_MODEL", "").strip()
+    client = _require_groq()
 
-    if client is None or not vision_model:
-        return (
-            "Image analysis is not configured. Add GROQ_API_KEY and GROQ_VISION_MODEL "
-            "to your .env file. Images cannot confirm or rule out a medical diagnosis."
-        )
+    vision_model = os.getenv(
+        "GROQ_VISION_MODEL",
+        "qwen/qwen3.8-27b",
+    ).strip()
 
-    image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+    encoded_image = base64.b64encode(image_bytes).decode("utf-8")
 
-    completion = client.chat.completions.create(
+    response = client.chat.completions.create(
         model=vision_model,
+        temperature=0.1,
+        max_tokens=700,
         messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You describe images for medical education. Describe only "
+                    "visible features objectively. Do not diagnose a person, "
+                    "identify a person, or claim certainty from an image. "
+                    "If image quality is poor, clearly say so."
+                ),
+            },
             {
                 "role": "user",
                 "content": [
                     {
                         "type": "text",
                         "text": (
-                            f"Describe visible features in this image in response to: {prompt}. "
-                            "Do not diagnose. State that clinical assessment is required."
+                            f"User request: {prompt}\n\n"
+                            "Give a concise objective image description and "
+                            "include a brief educational disclaimer."
                         ),
                     },
                     {
                         "type": "image_url",
                         "image_url": {
-                            "url": f"data:image/jpeg;base64,{image_base64}"
+                            "url": (
+                                "data:image/jpeg;base64,"
+                                f"{encoded_image}"
+                            )
                         },
                     },
                 ],
-            }
+            },
         ],
     )
 
-    return completion.choices[0].message.content
+    return (
+        response.choices[0].message.content
+        or "I could not analyze that image."
+    ).strip()
